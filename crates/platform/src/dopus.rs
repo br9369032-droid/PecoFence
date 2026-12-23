@@ -7,7 +7,7 @@ use crate::bindings::{CREATE_NO_WINDOW, FindWindowW, HWND};
 use crate::desktop::{class_name, is_visible, window_pid};
 use crate::wide::to_wide;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows_core::PCWSTR;
 
@@ -29,12 +29,14 @@ pub fn topmost_lister() -> Option<HWND> {
 }
 
 /// The folder of the active tab of `lister`, asked from Directory Opus's `dopusrt.exe` next to
-/// the lister's own dopus.exe. Blocks for up to a few seconds: call it on a worker thread.
-/// `None` (with the reason in the log) when dopusrt is missing, does not answer, or the tab
-/// shows no file-system folder.
-pub fn lister_folder(lister: HWND) -> Option<PathBuf> {
+/// the lister's own dopus.exe. The answer is written by Directory Opus to a file in
+/// `answer_dir` (the caller's own folder — a portable run's `config\logs`), read here and
+/// removed. Blocks for up to a few seconds: call it on a worker thread. `None` (with the
+/// reason in the log) when dopusrt is missing, does not answer, or the tab shows no
+/// file-system folder.
+pub fn lister_folder(lister: HWND, answer_dir: &Path) -> Option<PathBuf> {
     let started = Instant::now();
-    let found = read_folder(lister);
+    let found = read_folder(lister, answer_dir);
     let ms = started.elapsed().as_millis() as u64;
     match found {
         Ok(p) => {
@@ -53,16 +55,23 @@ pub fn lister_folder(lister: HWND) -> Option<PathBuf> {
     }
 }
 
-fn read_folder(lister: HWND) -> Result<PathBuf, String> {
+/// The answer file of one ask, in the caller's folder.
+fn answer_file(dir: &Path, pid: u32, n: u32) -> PathBuf {
+    dir.join(format!("pecofence-dopus-{pid}-{n}.xml"))
+}
+
+fn read_folder(lister: HWND, answer_dir: &Path) -> Result<PathBuf, String> {
     let exe =
         crate::process::image_path(window_pid(lister)).ok_or("no image path of the lister")?;
     let rt = exe.with_file_name("dopusrt.exe");
     if !rt.is_file() {
         return Err(format!("no {}", rt.display()));
     }
+    std::fs::create_dir_all(answer_dir)
+        .map_err(|e| format!("no answer folder {}: {e}", answer_dir.display()))?;
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let file = std::env::temp_dir().join(format!("pecofence-dopus-{}-{n}.xml", std::process::id()));
+    let file = answer_file(answer_dir, std::process::id(), n);
     let _ = std::fs::remove_file(&file);
     // The path in quotes and `,paths` after them, as Directory Opus's own examples write it.
     let mut child = std::process::Command::new(&rt)
@@ -173,6 +182,14 @@ mod tests {
 	<path active_lister="0" active_tab="0" lister="0x1d0e6" side="1" tab="0x60d4b" tab_state="0">C:\Temp</path>
 	<path active_lister="0" active_tab="1" lister="0x1d0e6" side="1" tab="0x60d5c" tab_state="1">C:\Data\R&amp;D</path>
 "#;
+
+    #[test]
+    fn the_answer_file_is_in_the_callers_folder() {
+        assert_eq!(
+            answer_file(Path::new(r"C:\PecoFence\config\logs"), 42, 3),
+            PathBuf::from(r"C:\PecoFence\config\logs\pecofence-dopus-42-3.xml")
+        );
+    }
 
     #[test]
     fn the_active_tab_of_the_named_lister() {

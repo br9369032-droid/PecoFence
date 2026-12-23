@@ -130,7 +130,7 @@ fn parse_args() -> app::Args {
         light: has("--light"),
         dark: has("--dark"),
         wallpaper_override: value("--wallpaper"),
-        portable: has("--portable"),
+        portable: portable_mode(),
         no_hide_icons: has("--no-hide-icons"),
         exit_after_ms: value("--exit-after").and_then(|v| v.parse().ok()),
         dump_stats: has("--dump-stats"),
@@ -143,13 +143,110 @@ fn parse_args() -> app::Args {
     }
 }
 
-/// `%LOCALAPPDATA%\PecoFence`: the logs (see `pecofence_core::brand::log_file_name`) and crash
-/// dumps. Without `LOCALAPPDATA` in the environment, the folder Windows names.
+/// The folder this program's exe is in.
+pub(crate) fn program_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(std::path::Path::to_path_buf)
+}
+
+/// The one data root of a portable run: `config` next to the program. Everything a portable
+/// run writes lives under it (the configuration and what hangs off it, `logs`, and
+/// `WebView2Profiles`).
+pub(crate) fn data_root() -> Option<std::path::PathBuf> {
+    program_dir().map(|dir| dir.join("config"))
+}
+
+/// Whether this run is portable, from its three signs: `--portable` forces it; without the
+/// flag a copy is portable unless it is the Store edition (packaged) or Setup installed it
+/// (its uninstaller stands next to the program), which keep their folders in AppData.
+fn portable_from(forced: bool, packaged: bool, uninstaller_beside: bool) -> bool {
+    forced || (!packaged && !uninstaller_beside)
+}
+
+/// Whether this run is portable ([`portable_from`]). Settled once, before the log starts, so
+/// every folder of the run agrees; a `--portable` added to a shortcut or a startup entry of
+/// an installed copy still forces the folder next to the program.
+pub(crate) fn portable_mode() -> bool {
+    static PORTABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PORTABLE.get_or_init(|| {
+        portable_from(
+            std::env::args().any(|arg| arg == "--portable"),
+            pecofence_platform::process::is_packaged(),
+            program_dir().is_some_and(|dir| dir.join("unins000.exe").is_file()),
+        )
+    })
+}
+
+/// The logs (see `pecofence_core::brand::log_file_name`) and crash dumps: `config\logs` next
+/// to the program for a portable run (the startup probe has shown it writable), else
+/// `%LOCALAPPDATA%\PecoFence` — without `LOCALAPPDATA` in the environment, the folder
+/// Windows names.
 pub(crate) fn log_dir() -> Option<std::path::PathBuf> {
-    let (base, _) = pecofence_platform::shell::local_app_data().ok()?;
-    let dir = base.join("PecoFence");
+    let dir = if portable_mode() {
+        data_root()?.join("logs")
+    } else {
+        let (base, _) = pecofence_platform::shell::local_app_data().ok()?;
+        base.join("PecoFence")
+    };
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
+}
+
+/// Shows that `root` takes what a portable run writes there: the folder and its `logs`, a
+/// file written and renamed in it (saving the configuration renames over `config.json`).
+/// The probe file carries the process id, so a test instance beside the main one probes its
+/// own, and goes again either way.
+fn probe_writable(root: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(root)?;
+    std::fs::create_dir_all(root.join("logs"))?;
+    let probe = root.join(format!(".write-probe-{}", std::process::id()));
+    let renamed = root.join(format!(".write-probe-{}.renamed", std::process::id()));
+    let tried = std::fs::write(&probe, b"pecofence write probe\n")
+        .and_then(|()| std::fs::rename(&probe, &renamed));
+    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_file(&renamed);
+    tried
+}
+
+/// What the startup probe says when the program's folder is not writable. The configuration
+/// has not been read, so the language is the system's; the path and the system's error are
+/// in it, so the user can see which folder and why.
+fn unwritable_message(root: &std::path::Path, error: &std::io::Error) -> String {
+    pecofence_core::i18n::set_language(
+        pecofence_core::i18n::Language::System.resolve(pecofence_platform::locale::ui_language()),
+    );
+    pecofence_core::i18n::format(
+        "PecoFence 所在文件夹不可写：{0}\n{1}\n请把 PecoFence 移到可写的文件夹后重试。",
+        &[root.display().to_string(), error.to_string()],
+    )
+}
+
+/// A portable run writes only in the program's folder: when that folder is not writable it
+/// says so and ends, rather than fall back to AppData or the temporary folder and lose the
+/// configuration there. Called once the single instance is held (a second launch and an
+/// update probe have ended by then) and before the log starts. An installed or Store copy
+/// is not probed: its folders are AppData's, as before.
+fn probe_portable_folder() {
+    if !portable_mode() || std::env::args().any(|arg| arg == "--update-probe") {
+        return;
+    }
+    let (root, error) = match data_root() {
+        Some(root) => match probe_writable(&root) {
+            Ok(()) => return,
+            Err(error) => (root, error),
+        },
+        None => (
+            std::path::PathBuf::from("config"),
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the program's own folder could not be found",
+            ),
+        ),
+    };
+    window::warn(None, &unwritable_message(&root, &error), "PecoFence");
+    std::process::exit(1);
 }
 
 /// The size at which a log file is put aside as the previous one while the app runs (every
@@ -215,8 +312,10 @@ fn start_log(
 /// that gave PecoFence a pipe for stderr and did not read it stopped the start after the
 /// first 4 KB of lines (28 lines), every thread behind the one that waited; one that gave a
 /// file made every line wait for the disk. A program started by Explorer, from a terminal or
-/// by the test kit has no stderr at all (the handle is 0). Without a log folder the lines
-/// still go to stderr, the only place left.
+/// by the test kit has no stderr at all (the handle is 0). Without a log folder an installed
+/// or Store copy's lines still go to stderr, the only place left; a portable run's folder
+/// was probed writable before this, so its lines are dropped rather than sent there if the
+/// log file itself cannot be opened (a viewer holding it, say).
 fn init_logging(instance: Option<&str>) {
     use pecofence_core::brand;
     use tracing_subscriber::filter::Targets;
@@ -252,6 +351,12 @@ fn init_logging(instance: Option<&str>) {
                         .with_ansi(false)
                         .with_writer(file),
                 )
+                .with(share)
+                .with(filter)
+                .init();
+        }
+        None if portable_mode() => {
+            tracing_subscriber::registry()
                 .with(share)
                 .with(filter)
                 .init();
@@ -399,6 +504,11 @@ fn main() -> Result<()> {
     }
     BY_SIGNIN_TASK.store(by_signin_task, std::sync::atomic::Ordering::Relaxed);
 
+    // The arguments (and with them whether this run is portable) are settled before the log
+    // starts, so the log lands in the same tree as everything else of the run; a portable
+    // run's folder is probed writable here, before the log or an update's leftovers write.
+    let mut args = parse_args();
+    probe_portable_folder();
     init_logging(instance.as_deref());
     // Lines logged before an early return below (a start that failed) are waited for.
     let _log = LogWritten;
@@ -421,7 +531,6 @@ fn main() -> Result<()> {
     // Before the watchdog or anything else of the program folder is used.
     app::finish_zip_update();
 
-    let mut args = parse_args();
     args.instance = instance;
     args.restarted_after_crash = restarted_after_crash;
     args.restart_times = restart_times;
@@ -490,4 +599,41 @@ fn main() -> Result<()> {
         log_file::written(EXIT_WAIT);
     }
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_is_portable_unless_packaged_or_installed_and_the_flag_forces_it() {
+        // A ZIP copy double-clicked as it is: portable with no flag at all.
+        assert!(portable_from(false, false, false));
+        // The Store edition and a Setup installation keep their AppData folders.
+        assert!(!portable_from(false, true, false));
+        assert!(!portable_from(false, false, true));
+        assert!(!portable_from(false, true, true));
+        // `--portable` (an old shortcut or startup entry) forces it either way.
+        assert!(portable_from(true, true, true));
+    }
+
+    #[test]
+    fn the_probe_makes_the_data_root_and_leaves_nothing_behind() {
+        let root = std::env::temp_dir().join(format!("pecofence-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        probe_writable(&root).unwrap();
+        assert!(root.join("logs").is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "only logs");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_probe_fails_where_a_file_stands_in_the_roots_place() {
+        let root =
+            std::env::temp_dir().join(format!("pecofence-probe-file-{}", std::process::id()));
+        let _ = std::fs::remove_file(&root);
+        std::fs::write(&root, b"not a folder").unwrap();
+        assert!(probe_writable(&root).is_err());
+        std::fs::remove_file(&root).unwrap();
+    }
 }

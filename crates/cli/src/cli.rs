@@ -637,7 +637,7 @@ pub enum BackupCmd {
     List,
     /// Restore one of the listed backups (the current layout is snapshotted first)
     #[command(
-        after_help = "Example: pecofence-cli backup restore \"C:\\Users\\me\\AppData\\Roaming\\PecoFence\\backups\\2026-09-23.json\"
+        after_help = "Example: pecofence-cli backup restore \"C:\\PecoFence\\config\\backups\\2026-09-23.json\"
          (a path exactly as printed by `backup list`)"
     )]
     Restore {

@@ -13,7 +13,9 @@ const USAGE_URL: &str = "https://usage.pecofence.jiang.jp";
 /// A test's own listener in place of `USAGE_URL`, taken only when it starts with
 /// `http://127.0.0.1:`. With it a test run records and sends.
 const URL_VAR: &str = "PECOFENCE_USAGE_URL";
-/// In `%LOCALAPPDATA%\PecoFence`; beside the configuration for the portable edition.
+/// Beside the configuration for a portable run (`config\usage.json`); in the log folder
+/// (`%LOCALAPPDATA%\PecoFence`) for an installed or Store copy, where it has always been,
+/// so its install number carries over.
 const FILE_NAME: &str = "usage.json";
 /// The file is written this often at most, and only when something changed.
 const WRITE_EVERY: Duration = Duration::from_secs(5 * 60);

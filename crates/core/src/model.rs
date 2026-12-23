@@ -335,6 +335,54 @@ pub struct Settings {
     /// of a still capture.
     #[serde(default)]
     pub live_wallpaper: LiveWallpaperSettings,
+    /// 桌面常驻搜索框: a glass capsule that stays on the desktop and searches the files and
+    /// folders on it (the user's and the public desktop, subfolders included), with pinyin.
+    #[serde(default)]
+    pub desktop_search: DesktopSearchSettings,
+}
+
+/// 桌面常驻搜索框. On by default. The capsule's place is remembered where it was dragged to:
+/// `x`/`y` are the capsule's top-left corner in DIPs from the top-left of the work area of
+/// `monitor` (the same monitor name [`NormGeometry::monitor`] holds); all three `None` (the
+/// default) puts it centred near the top of the primary monitor's work area. The window layer
+/// clamps a remembered place back into the work area, so a monitor that went away or shrank
+/// cannot strand the capsule off screen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, rename_all = "camelCase")]
+pub struct DesktopSearchSettings {
+    /// The capsule shows on the desktop.
+    pub enabled: bool,
+    /// Capsule top-left X in DIPs from the work area's left edge; `None` = default place.
+    #[serde(deserialize_with = "desktop_search_coord_in_range")]
+    pub x: Option<f32>,
+    /// Capsule top-left Y in DIPs from the work area's top edge; `None` = default place.
+    #[serde(deserialize_with = "desktop_search_coord_in_range")]
+    pub y: Option<f32>,
+    /// Which monitor's work area `x`/`y` are measured from; `None` = the primary monitor.
+    pub monitor: Option<String>,
+}
+
+impl Default for DesktopSearchSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            x: None,
+            y: None,
+            monitor: None,
+        }
+    }
+}
+
+/// A capsule coordinate edited by hand loads clamped to a generous range (and a non-finite
+/// value as no remembered place), like an idle opacity: one number out of range must not make
+/// the whole file unreadable. The window layer does the real clamping into the work area.
+fn desktop_search_coord_in_range<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<f32>, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(-16384.0, 16384.0)))
 }
 
 /// 动态壁纸实时渲染: off by default, 30 fps when on. It acts where Windows.Graphics.Capture reads the
@@ -614,6 +662,7 @@ impl Default for Settings {
             desktop_path: None,
             tools: ToolSettings::default(),
             live_wallpaper: LiveWallpaperSettings::default(),
+            desktop_search: DesktopSearchSettings::default(),
         }
     }
 }
@@ -3571,6 +3620,46 @@ mod tests {
         assert!(legacy.undo_notices);
         assert!(!legacy.hide_inbox_when_icons_shown);
         assert!(!legacy.keep_icons_hidden);
+    }
+
+    #[test]
+    fn desktop_search_defaults_on_and_reads_older_files() {
+        // A file from before the capsule existed: no `desktopSearch` at all.
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(
+            json.as_object_mut()
+                .unwrap()
+                .remove("desktopSearch")
+                .is_some()
+        );
+        let legacy: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.desktop_search, DesktopSearchSettings::default());
+        assert!(legacy.desktop_search.enabled);
+        assert_eq!(legacy.desktop_search.x, None);
+        assert_eq!(legacy.desktop_search.y, None);
+        assert_eq!(legacy.desktop_search.monitor, None);
+
+        // A partial object keeps the defaults of the fields it does not name.
+        let partial: DesktopSearchSettings =
+            serde_json::from_value(serde_json::json!({ "x": 120.5 })).unwrap();
+        assert!(partial.enabled);
+        assert_eq!(partial.x, Some(120.5));
+        assert_eq!(partial.y, None);
+
+        // A remembered place round-trips; coordinates edited by hand load clamped.
+        let placed = DesktopSearchSettings {
+            enabled: false,
+            x: Some(40.0),
+            y: Some(24.0),
+            monitor: Some("\\\\.\\DISPLAY1".into()),
+        };
+        let back: DesktopSearchSettings =
+            serde_json::from_value(serde_json::to_value(&placed).unwrap()).unwrap();
+        assert_eq!(back, placed);
+        let wild: DesktopSearchSettings =
+            serde_json::from_value(serde_json::json!({ "x": 1e9, "y": -1e9 })).unwrap();
+        assert_eq!(wild.x, Some(16384.0));
+        assert_eq!(wild.y, Some(-16384.0));
     }
 
     #[test]

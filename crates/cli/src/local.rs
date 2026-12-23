@@ -1,7 +1,8 @@
 //! Commands that work without the app (or mostly so): `paths`, `log`, `config check`. They
-//! know where PecoFence keeps its files the same way the app does (`%LOCALAPPDATA%\PecoFence`
-//! for the log and crash dumps, `%APPDATA%\PecoFence` for `config.json` unless a running
-//! instance says otherwise, e.g. `--portable`).
+//! know where PecoFence keeps its files the same way the app does: a portable copy keeps
+//! everything in the `config` folder next to the program (`config\config.json`, the log and
+//! crash dumps in `config\logs`), and this CLI stands next to that program, so its own
+//! folder is the root unless a running instance says otherwise.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -79,29 +80,13 @@ impl Paths {
     }
 }
 
-/// Pure: the default locations from the two profile folders and the instance name (the app's
-/// `log_dir` / `ConfigStore::with_legacy` rules, without touching the disk for the config).
-pub fn default_paths(
-    local_appdata: Option<&Path>,
-    appdata: Option<&Path>,
-    instance: Option<&str>,
-    legacy_config_exists: impl Fn(&Path) -> bool,
-) -> (PathBuf, PathBuf, PathBuf) {
-    let local = local_appdata
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let roaming = appdata
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let log_dir = local.join(brand::NAME);
+/// Pure: the default locations from the program folder this CLI stands in and the instance
+/// name — the portable layout (`config\config.json`, `config\logs`), without touching the
+/// disk.
+pub fn default_paths(program_dir: &Path, instance: Option<&str>) -> (PathBuf, PathBuf, PathBuf) {
+    let config_dir = program_dir.join("config");
+    let log_dir = config_dir.join("logs");
     let log_name = brand::log_file_name(instance, brand::LOG);
-    let preferred = roaming.join(brand::NAME);
-    let legacy = roaming.join(brand::LEGACY_DATA_DIR);
-    let config_dir = if !legacy_config_exists(&preferred) && legacy_config_exists(&legacy) {
-        legacy
-    } else {
-        preferred
-    };
     (
         config_dir.join("config.json"),
         log_dir.join(log_name),
@@ -109,31 +94,44 @@ pub fn default_paths(
     )
 }
 
+/// Pure: the log folder of a running instance whose configuration is `config`. A portable
+/// copy's configuration stands in its `config` folder and its log in `logs` under it, so
+/// the log folder comes from the configuration's folder; an installed or Store copy's
+/// configuration stands in `%APPDATA%\PecoFence` (or the old name) and its log in
+/// `installed_log_dir` (`%LOCALAPPDATA%\PecoFence`), as it always has.
+fn log_dir_for_config(config: &Path, installed_log_dir: &Path) -> PathBuf {
+    match config.parent() {
+        Some(dir) if dir.file_name().is_some_and(|name| name == "config") => dir.join("logs"),
+        _ => installed_log_dir.to_path_buf(),
+    }
+}
+
 /// Resolves the paths, asking a running instance for its config path first (`status.get`).
 pub fn resolve(instance: Option<&str>, status_config_path: Option<String>) -> Paths {
-    // As the app finds them: the variable, or without it the folder Windows names.
-    let local = pecofence_platform::shell::local_app_data()
+    let program_dir = std::env::current_exe()
         .ok()
-        .map(|(dir, _)| dir);
-    let roaming = pecofence_platform::shell::roaming_app_data()
-        .ok()
-        .map(|(dir, _)| dir);
-    let has_data = |dir: &Path| {
-        dir.join("config.json").is_file()
-            || dir.join("config.bak").is_file()
-            || dir.join("backups").is_dir()
-    };
-    let (default_config, log, log_dir) =
-        default_paths(local.as_deref(), roaming.as_deref(), instance, has_data);
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let (default_config, log, log_dir) = default_paths(&program_dir, instance);
     match status_config_path {
-        Some(p) => Paths {
-            instance: instance.map(str::to_string),
-            running: true,
-            source: "status",
-            config: PathBuf::from(p),
-            log,
-            log_dir,
-        },
+        Some(p) => {
+            let config = PathBuf::from(p);
+            // Only an installed or Store copy's log folder is looked up outside the
+            // program's folder; a portable copy's comes from its configuration's folder.
+            let installed = pecofence_platform::shell::local_app_data()
+                .map(|(dir, _)| dir.join(brand::NAME))
+                .unwrap_or_default();
+            let log_dir = log_dir_for_config(&config, &installed);
+            let log = log_dir.join(brand::log_file_name(instance, brand::LOG));
+            Paths {
+                instance: instance.map(str::to_string),
+                running: true,
+                source: "status",
+                config,
+                log,
+                log_dir,
+            }
+        }
         None => Paths {
             instance: instance.map(str::to_string),
             running: false,
@@ -278,34 +276,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_paths_follow_the_apps_rules() {
-        let local = Path::new("C:\\Users\\me\\AppData\\Local");
-        let roaming = Path::new("C:\\Users\\me\\AppData\\Roaming");
-        let (config, log, log_dir) = default_paths(Some(local), Some(roaming), None, |_| false);
-        assert_eq!(
-            config,
-            PathBuf::from("C:\\Users\\me\\AppData\\Roaming\\PecoFence\\config.json")
-        );
+    fn default_paths_are_the_portable_layout_next_to_the_cli() {
+        let program = Path::new(r"C:\PecoFence");
+        let (config, log, log_dir) = default_paths(program, None);
+        assert_eq!(config, PathBuf::from(r"C:\PecoFence\config\config.json"));
         assert_eq!(
             log,
-            PathBuf::from("C:\\Users\\me\\AppData\\Local\\PecoFence\\pecofence.log")
+            PathBuf::from(r"C:\PecoFence\config\logs\pecofence.log")
         );
-        assert_eq!(
-            log_dir,
-            PathBuf::from("C:\\Users\\me\\AppData\\Local\\PecoFence")
-        );
+        assert_eq!(log_dir, PathBuf::from(r"C:\PecoFence\config\logs"));
 
         // A named instance logs to its own file; the config folder is shared.
-        let (_, log, _) = default_paths(Some(local), Some(roaming), Some(" test "), |_| false);
+        let (_, log, _) = default_paths(program, Some(" test "));
         assert!(log.ends_with("pecofence.test.log"), "{log:?}");
+    }
 
-        // Legacy data folder is used only when the new one has nothing.
-        let (config, _, _) = default_paths(Some(local), Some(roaming), None, |dir| {
-            dir.ends_with("OpenFence")
-        });
-        assert!(config.ends_with("OpenFence\\config.json"), "{config:?}");
-        let (config, _, _) = default_paths(Some(local), Some(roaming), None, |_| true);
-        assert!(config.ends_with("PecoFence\\config.json"), "{config:?}");
+    #[test]
+    fn a_running_instances_log_folder_comes_from_its_configuration() {
+        let installed = Path::new(r"C:\Users\me\AppData\Local\PecoFence");
+        // A portable copy, wherever it stands: `logs` under its `config` folder.
+        assert_eq!(
+            log_dir_for_config(
+                Path::new(r"D:\apps\PecoFence\config\config.json"),
+                installed
+            ),
+            PathBuf::from(r"D:\apps\PecoFence\config\logs")
+        );
+        // An installed or Store copy: the log folder it has always had.
+        for config in [
+            r"C:\Users\me\AppData\Roaming\PecoFence\config.json",
+            r"C:\Users\me\AppData\Roaming\OpenFence\config.json",
+        ] {
+            assert_eq!(
+                log_dir_for_config(Path::new(config), installed),
+                installed,
+                "{config}"
+            );
+        }
     }
 
     #[test]

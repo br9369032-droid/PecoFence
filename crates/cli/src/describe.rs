@@ -319,7 +319,7 @@ pub const COMMANDS: &[Entry] = &[
         "backup restore",
         Some("backups.restore"),
         "Restore a backup by the exact path from `backup list`; the current layout is snapshotted first",
-        "pecofence-cli backup restore C:\\Users\\me\\AppData\\Roaming\\PecoFence\\backups\\2026-09-23.json"
+        "pecofence-cli backup restore C:\\PecoFence\\config\\backups\\2026-09-23.json"
     ),
     entry!(
         "peek start",

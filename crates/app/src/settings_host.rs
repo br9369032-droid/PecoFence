@@ -160,13 +160,22 @@ pub fn load_library() {
     );
 }
 
-/// WebView2's user data folder of this instance (the web plugins' profiles are in it too).
-/// In the temporary folder only when Windows names no local application data folder at all:
-/// the browser cannot start without one, and it builds a lost profile again.
+/// WebView2's user data folder of this instance (the web plugins' profiles are in it too):
+/// `config\WebView2Profiles` next to the program for a portable run, else under
+/// `%LOCALAPPDATA%\PecoFence` — in the temporary folder only when Windows names no local
+/// application data folder at all: the browser cannot start without one, and it builds a
+/// lost profile again.
 pub fn user_data_folder() -> PathBuf {
-    pecofence_platform::shell::local_app_data()
-        .map_or_else(|_| std::env::temp_dir(), |(dir, _)| dir)
-        .join("PecoFence")
+    let base = if crate::portable_mode() {
+        // The startup probe has ended a portable run with no writable folder next to the
+        // program; the unwritable name is what is left if this is reached without one.
+        crate::data_root().unwrap_or_else(|| PathBuf::from(r"<no configuration folder>\PecoFence"))
+    } else {
+        pecofence_platform::shell::local_app_data()
+            .map_or_else(|_| std::env::temp_dir(), |(dir, _)| dir)
+            .join("PecoFence")
+    };
+    base
         // Keep independent instances from sharing incompatible controller options.
         .join("WebView2Profiles")
         .join(profile_name(

@@ -516,6 +516,8 @@ pub struct Args {
     pub light: bool,
     pub dark: bool,
     pub wallpaper_override: Option<String>,
+    /// A portable run (`crate::portable_mode`): everything it writes is in the `config`
+    /// folder next to the program.
     pub portable: bool,
     pub no_hide_icons: bool,
     pub exit_after_ms: Option<u32>,
@@ -787,7 +789,8 @@ pub struct App {
     desktop_arrange_after_frames: bool,
     /// `--no-hide-icons`: keep Explorer's icons visible this run without persisting the choice.
     no_hide_icons: bool,
-    /// `--portable`: the configuration lives next to the program, and so must the startup entry.
+    /// A portable run: the configuration lives next to the program, and so must the startup
+    /// entry.
     portable: bool,
     /// The Store edition's startup switch as a worker last read or set it (`StartupState as u8`,
     /// 0 not read yet), for [`Self::finish_store_startup`].
@@ -3663,8 +3666,8 @@ impl App {
             app.take_over_at_start(&own);
         }
         app.look_for_earlier_layout(&args);
-        // Portable/development runs do not change login startup. Normal releases
-        // adopt the renamed entry while keeping an existing working PecoFence copy.
+        // A portable run registers nothing by itself (below); an installed copy adopts the
+        // renamed entry while keeping an existing working PecoFence copy.
         if !args.portable {
             if let Err(error) = pecofence_platform::autostart::reconcile_product(
                 app.state.config.settings.autostart,

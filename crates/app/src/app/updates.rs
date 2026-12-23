@@ -163,11 +163,14 @@ pub(super) struct Updates {
     done: Arc<Mutex<Vec<std::result::Result<Done, String>>>>,
 }
 
-/// Where downloaded setups wait to run (our own local data folder, never a shared temp
-/// directory); emptied on the next start.
+/// Where downloaded setups wait to run: `update` in the log folder (`config\logs\update`
+/// for a portable run), never a shared temp directory; emptied on the next start. Without
+/// a log folder the data root's `logs\update` is named, so the download fails where it
+/// stands instead of landing somewhere else.
 fn download_dir() -> PathBuf {
     crate::log_dir()
-        .unwrap_or_else(std::env::temp_dir)
+        .or_else(|| crate::data_root().map(|root| root.join("logs")))
+        .unwrap_or_else(|| PathBuf::from(r"<no configuration folder>\logs"))
         .join("update")
 }
 

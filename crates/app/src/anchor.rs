@@ -430,28 +430,41 @@ struct DesktopIcons {
 
 impl DesktopIcons {
     fn new() -> Self {
-        // In the temporary folder only when Windows names no local application data folder at
-        // all: a marker there still brings the icons back after a crash, none would not.
-        let base = pecofence_platform::shell::local_app_data()
-            .map_or_else(|_| std::env::temp_dir(), |(dir, _)| dir)
-            .join("PecoFence");
+        // A portable run's markers (and the watchdog's stamp beside them) live in
+        // `config\logs` next to the program, and no marker elsewhere is adopted. An
+        // installed or Store copy keeps `%LOCALAPPDATA%\PecoFence` — in the temporary
+        // folder only when Windows names no local application data folder at all: a marker
+        // there still brings the icons back after a crash, none would not.
+        let (base, adopt_legacy) = if crate::portable_mode() {
+            // The startup probe has ended a portable run with no writable folder next to
+            // the program; the unwritable name is what is left without one.
+            let base = crate::data_root()
+                .map(|root| root.join("logs"))
+                .unwrap_or_else(|| PathBuf::from(r"<no configuration folder>\logs"));
+            (base, false)
+        } else {
+            let base = pecofence_platform::shell::local_app_data()
+                .map_or_else(|_| std::env::temp_dir(), |(dir, _)| dir)
+                .join("PecoFence");
+            (base, true)
+        };
         // A second (test) instance keeps its own marker so it never adopts the main one's.
         let marker = match pecofence_core::brand::var("PECOFENCE_INSTANCE") {
             Ok(n) if !n.trim().is_empty() => format!("icons-hidden.{}.marker", n.trim()),
             _ => "icons-hidden.marker".to_string(),
         };
-        Self::in_dir(&base, &marker)
+        Self::in_dir(&base, &marker, adopt_legacy)
     }
 
-    /// The marker named `name` in `base`, or in the legacy folder next to it if only that one
-    /// has it.
-    fn in_dir(base: &Path, name: &str) -> Self {
+    /// The marker named `name` in `base`, or — where `adopt_legacy` — in the legacy folder
+    /// next to it if only that one has it.
+    fn in_dir(base: &Path, name: &str, adopt_legacy: bool) -> Self {
         let current = base.join(name);
         let legacy = base
             .with_file_name(pecofence_core::brand::LEGACY_DATA_DIR)
             .join(name);
         let kept = current.with_extension("kept");
-        let marker = if !current.exists() && legacy.exists() {
+        let marker = if adopt_legacy && !current.exists() && legacy.exists() {
             legacy
         } else {
             current
@@ -3941,11 +3954,15 @@ mod tests {
         let legacy = root.join(pecofence_core::brand::LEGACY_DATA_DIR);
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("icons-hidden.marker"), b"").unwrap();
-        let icons = DesktopIcons::in_dir(&ours, "icons-hidden.marker");
+        let icons = DesktopIcons::in_dir(&ours, "icons-hidden.marker", true);
         assert_eq!(icons.marker, legacy.join("icons-hidden.marker"));
         assert_eq!(icons.kept, ours.join("icons-hidden.kept"));
+        // A portable run adopts no marker from elsewhere, legacy folder included.
+        let icons = DesktopIcons::in_dir(&ours, "icons-hidden.marker", false);
+        assert_eq!(icons.marker, ours.join("icons-hidden.marker"));
+        assert_eq!(icons.kept, ours.join("icons-hidden.kept"));
         std::fs::remove_dir_all(&root).unwrap();
-        let icons = DesktopIcons::in_dir(&ours, "icons-hidden.test.marker");
+        let icons = DesktopIcons::in_dir(&ours, "icons-hidden.test.marker", true);
         assert_eq!(icons.marker, ours.join("icons-hidden.test.marker"));
         assert_eq!(icons.kept, ours.join("icons-hidden.test.kept"));
     }

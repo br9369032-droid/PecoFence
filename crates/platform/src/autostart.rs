@@ -65,7 +65,8 @@ pub fn reconcile_product(wanted: bool, development: bool) -> Result<()> {
 
 /// Explicit settings changes address both names, avoiding duplicate login launches.
 /// Store (MSIX) installs leave the registry alone: the package startup task owns autostart.
-/// A portable copy's entry starts it with `--portable`, so it opens its own configuration.
+/// A portable copy's entry starts it with `--portable`: not needed to find its configuration
+/// any more, but kept so an older version started from the same entry opens it too.
 pub fn set_product_enabled(enabled: bool, portable: bool) -> Result<()> {
     use pecofence_core::brand::{LEGACY_AUTOSTART, NAME};
     if crate::process::is_packaged() {
@@ -78,9 +79,10 @@ pub fn set_product_enabled(enabled: bool, portable: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether the startup entry starts this portable copy. An entry from 0.2.2 or earlier starts
-/// it without `--portable`, which opens the %APPDATA% configuration at sign-in: it gets the
-/// flag here.
+/// Whether the startup entry starts this portable copy — the only entry a portable run
+/// claims; it registers nothing by itself. An entry without `--portable` (written by hand,
+/// or by a version that needed the flag to open the folder next to the program) gets the
+/// flag here, so every version opens the same configuration from it.
 pub fn adopt_portable_entry() -> bool {
     use pecofence_core::brand::NAME;
     let Some(command) = registered_command(NAME) else {
@@ -138,14 +140,19 @@ fn open_run_key() -> Result<HKEY> {
     Ok(hkey)
 }
 
+/// The Run value for `exe`: quoted, with `--portable` after it for a portable copy.
+fn entry_command(exe: &str, portable: bool) -> String {
+    let args = if portable { " --portable" } else { "" };
+    format!("\"{exe}\"{args}")
+}
+
 pub fn set_enabled(value_name: &str, enabled: bool, portable: bool) -> Result<()> {
     let hkey = open_run_key()?;
     let name = to_wide(value_name);
     // SAFETY: buffers outlive the calls; key closed afterwards.
     let status = unsafe {
         let s = if enabled {
-            let args = if portable { " --portable" } else { "" };
-            let cmd = to_wide(&format!("\"{}\"{args}", exe_path()));
+            let cmd = to_wide(&entry_command(&exe_path(), portable));
             let bytes: Vec<u8> = cmd.iter().flat_map(|c| c.to_le_bytes()).collect();
             RegSetValueExW(hkey, PCWSTR(name.as_ptr()), None, REG_SZ, Some(&bytes))
         } else {
@@ -286,6 +293,18 @@ mod tests {
         );
         // Registered to another copy (older version elsewhere, or deleted): take over.
         assert!(startup_actions(true, false, Some(false), false).register_current);
+    }
+
+    #[test]
+    fn a_portable_copys_entry_keeps_the_flag_and_an_installed_ones_has_none() {
+        assert_eq!(
+            entry_command(r"C:\PecoFence\pecofence.exe", true),
+            r#""C:\PecoFence\pecofence.exe" --portable"#
+        );
+        assert_eq!(
+            entry_command(r"C:\PecoFence\pecofence.exe", false),
+            r#""C:\PecoFence\pecofence.exe""#
+        );
     }
 
     #[test]

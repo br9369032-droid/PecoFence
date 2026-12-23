@@ -171,7 +171,7 @@ impl SyncReport {
 /// How the configuration folder was found (`folder_from` in the start log).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderFrom {
-    /// `--portable`: the folder next to the program.
+    /// A portable run: the `config` folder next to the program.
     Portable,
     /// The environment variable `APPDATA`.
     Env,
@@ -199,14 +199,14 @@ impl FolderFrom {
 const NO_CONFIG_DIR: &str = r"<no configuration folder>\PecoFence";
 
 fn portable_config_dir() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_default();
-    exe.parent()
-        .map(|p| p.join("config"))
-        .unwrap_or_else(|| PathBuf::from("config"))
+    // The startup probe has already ended a portable run whose folder cannot be written (or
+    // found at all); the unwritable name is what is left if this is reached without one, so
+    // nothing is ever written relative to the working directory.
+    crate::data_root().unwrap_or_else(|| PathBuf::from(NO_CONFIG_DIR))
 }
 
-/// The configuration folder and how it was found: next to the program for `--portable`, else
-/// `PecoFence` in the roaming application data folder `roaming` gives
+/// The configuration folder and how it was found: `config` next to the program for a
+/// portable run, else `PecoFence` in the roaming application data folder `roaming` gives
 /// (`shell::roaming_app_data`). Its error (no `APPDATA` in the environment, and Windows named
 /// no folder) is logged here and gives [`NO_CONFIG_DIR`].
 fn config_dir_from<E: std::fmt::Display>(
@@ -6421,10 +6421,11 @@ mod tests {
     fn the_config_folder_is_the_programs_the_variables_or_the_one_windows_names() {
         type Found = std::result::Result<(PathBuf, shell::AppDataFrom), &'static str>;
         let (dir, from) = config_dir_from(true, || -> Found {
-            panic!("the portable edition asks for no application data folder")
+            panic!("a portable run asks for no application data folder")
         });
         assert_eq!(from, FolderFrom::Portable);
         assert_eq!(dir, portable_config_dir());
+        assert_eq!(dir.file_name().unwrap(), "config");
         let roaming = PathBuf::from(r"C:\Users\a\AppData\Roaming");
         for (found, want) in [
             (shell::AppDataFrom::Env, FolderFrom::Env),

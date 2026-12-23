@@ -627,7 +627,11 @@ fn start_jump(dlg: HWND, source: Source, reason: &'static str) {
                     } else {
                         dopus::topmost_lister()
                     };
-                    lister.and_then(dopus::lister_folder)
+                    // Directory Opus writes its answer in our log folder
+                    // (`config\logs` for a portable run), never the temporary folder.
+                    lister.and_then(|lister| {
+                        crate::log_dir().and_then(|dir| dopus::lister_folder(lister, &dir))
+                    })
                 }
             };
             let Some(dir) = dir.filter(|d| d.is_dir()) else {
