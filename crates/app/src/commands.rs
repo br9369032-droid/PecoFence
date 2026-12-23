@@ -116,6 +116,10 @@ pub const WM_APP_ICONS_SELECTED: u32 = msg::WM_APP + 51;
 /// To a fence window: a worker thread has decoded the pictures of script or plugin rows that
 /// wait for them (`FenceViewState::take_script_pictures`).
 pub const WM_APP_SCRIPT_PICTURE: u32 = msg::WM_APP + 50;
+/// The desktop search capsule's index: a worker thread finished a scan of the desktop
+/// folders (wparam 0, the result waits in the App's slot), or a folder watcher saw a change
+/// under a desktop root (wparam 1: the index is dirty and a rescan is due after a pause).
+pub const WM_APP_DESKTOP_SEARCH: u32 = msg::WM_APP + 53;
 
 /// What a file drop does with the dropped paths (Explorer's Move / Copy / Create shortcut, the
 /// effect the drop target reported).
@@ -731,6 +735,26 @@ pub enum Command {
     EverythingResults {
         kind: usize,
         bytes: Vec<u8>,
+    },
+    /// 桌面常驻搜索框: the capsule's text changed (empty: no query). The text itself, so the
+    /// App searches what the capsule shows even if the box has moved on since.
+    DesktopSearchChanged(String),
+    /// Up / Down in the capsule: highlight the previous (-1) or next (+1) result, wrapping.
+    DesktopSearchStep(i32),
+    /// Enter in the capsule: open the highlighted result.
+    DesktopSearchOpen,
+    /// A click on a result row of the capsule: open that row.
+    DesktopSearchOpenRow(usize),
+    /// Ctrl+Enter in the capsule: open the folder holding the highlighted result.
+    DesktopSearchOpenFolder,
+    /// Esc in the capsule (not while the input method composes): clear and collapse, or
+    /// give the keyboard back when there is no text.
+    DesktopSearchEscape,
+    /// The pointer rests on a result row of the capsule: it becomes the highlighted one.
+    DesktopSearchHover(usize),
+    /// The capsule was dragged to `rect` (screen px) and let go: remember the place.
+    DesktopSearchMoved {
+        rect: RECT,
     },
     ApplyRulesNow,
     OpenSettings,

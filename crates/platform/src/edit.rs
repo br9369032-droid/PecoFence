@@ -5,6 +5,8 @@ use crate::bindings::*;
 use crate::wide::{from_wide, to_wide};
 use windows_core::{Error, PCWSTR, PWSTR, Result};
 
+// Not in the generated bindings (winuser.h).
+pub const EN_SETFOCUS: u32 = 0x0100;
 pub const EN_KILLFOCUS: u32 = crate::bindings::EN_KILLFOCUS as u32;
 pub const EN_CHANGE: u32 = crate::bindings::EN_CHANGE as u32;
 pub const WM_CTLCOLOREDIT_MSG: u32 = WM_CTLCOLOREDIT as u32;
@@ -255,6 +257,12 @@ impl EditControl {
                 back_color,
             })
         }
+    }
+
+    /// The control's own window, for the input method calls (`ime::composing`,
+    /// `ime::composition_string`) a self-drawn box makes about it.
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     pub fn focus(&self) {
@@ -551,6 +559,25 @@ fn window_text(hwnd: HWND) -> String {
 pub struct EditHandle(HWND);
 
 impl EditHandle {
+    /// Gives the control the keyboard.
+    pub fn focus(&self) {
+        // SAFETY: plain FFI call on our control.
+        unsafe {
+            let _ = SetFocus(Some(self.0));
+        }
+    }
+
+    /// Replaces the text (the parent gets `EN_CHANGE`) and puts the caret after it.
+    pub fn set_text(&self, text: &str) {
+        let wide = to_wide(text);
+        let end = text.encode_utf16().count();
+        // SAFETY: the buffer outlives the call; plain messages to our control.
+        unsafe {
+            let _ = SetWindowTextW(self.0, PCWSTR(wide.as_ptr()));
+            SendMessageW(self.0, EM_SETSEL as u32, WPARAM(end), LPARAM(end as isize));
+        }
+    }
+
     pub fn text(&self) -> String {
         window_text(self.0)
     }

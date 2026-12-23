@@ -1571,6 +1571,7 @@ impl App {
         for window in self.fences.values() {
             window.set_backdrops(backdrops.clone());
         }
+        self.desktop_search_visuals_changed();
         // How long ago each change signal came: none before a refresh the poll found means the
         // signals did not reach this process.
         let [setting_change, desktop_key, desktops_key, themes_folder] =
@@ -2030,6 +2031,7 @@ impl App {
         for w in self.fences.values() {
             w.set_theme(theme, backdrops.clone(), shadow);
         }
+        self.desktop_search_visuals_changed();
         // Leaving Liquid Glass stops the draws that would otherwise release old textures.
         self.ctx.bitmaps.borrow_mut().prune_wallpapers();
         if style_changed {

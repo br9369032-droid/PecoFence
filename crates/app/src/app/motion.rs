@@ -193,6 +193,7 @@ impl App {
         for w in self.fences.values() {
             w.recreate_surfaces(&self.ctx.stack);
         }
+        self.desktop_search_recreate();
         self.redraw_notices();
         // Fresh streams on the new device, for a live wallpaper still on screen.
         self.arm_live_frame_timer();
@@ -293,6 +294,7 @@ impl App {
                 needed.insert(icons.draw_key(key, px));
             }
         }
+        self.desktop_search_needed_icons(&icons, &mut needed);
         needed
     }
 
@@ -554,6 +556,7 @@ impl App {
             for w in self.fences.values() {
                 w.redraw_if_pending_icons();
             }
+            self.desktop_search_icons_ready();
         }
         if let Some(d) = next_retry {
             // Failed extractions waiting for another attempt, or the next re-check pass: come

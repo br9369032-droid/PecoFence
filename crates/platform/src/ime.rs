@@ -3,6 +3,7 @@
 //! composition starts in the search box.
 
 use crate::bindings::*;
+use crate::wide::from_wide;
 
 windows_core::link!("imm32.dll" "system" fn ImmGetContext(hwnd: HWND) -> isize);
 windows_core::link!("imm32.dll" "system" fn ImmReleaseContext(hwnd: HWND, himc: isize) -> windows_core::BOOL);
@@ -46,6 +47,41 @@ pub fn composing(hwnd: HWND) -> bool {
         let open = ImmGetCompositionStringW(himc, GCS_COMPSTR, std::ptr::null_mut(), 0) > 0;
         let _ = ImmReleaseContext(hwnd, himc);
         open
+    }
+}
+
+/// The word being composed in `hwnd` (the letters typed and not yet put into the text, as
+/// the input method shows them); empty when nothing is being composed. A window that draws
+/// its own text over an invisible EDIT (the desktop search capsule) draws this at its caret,
+/// underlined, so the composition is visible in the glass and not only in the input
+/// method's own window.
+pub fn composition_string(hwnd: HWND) -> String {
+    // SAFETY: plain FFI calls; the buffer is sized by the first call (bytes, without the
+    // terminator) and the context is released before returning.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc == 0 {
+            return String::new();
+        }
+        let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, std::ptr::null_mut(), 0);
+        let text = if bytes > 0 {
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
+            let got = ImmGetCompositionStringW(
+                himc,
+                GCS_COMPSTR,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 2) as u32,
+            );
+            if got > 0 {
+                from_wide(&buf[..(got as usize).div_ceil(2).min(buf.len())])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let _ = ImmReleaseContext(hwnd, himc);
+        text
     }
 }
 

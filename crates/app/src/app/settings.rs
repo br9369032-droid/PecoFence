@@ -1873,6 +1873,7 @@ impl App {
             }
         }
         let tray_changed = new.show_tray_icon != old.show_tray_icon;
+        let desktop_search_changed = new.desktop_search.enabled != old.desktop_search.enabled;
         let menus_changed = new.menu_color != old.menu_color;
         let menu_style_changed = new.menu_style != old.menu_style;
         let per_desktop_changed = new.per_desktop_fences != old.per_desktop_fences;
@@ -1907,6 +1908,9 @@ impl App {
         self.sync_peek_hotkey();
         self.sync_windows_desktop_hotkey();
         self.sync_dialog_jump();
+        if desktop_search_changed {
+            self.sync_desktop_search();
+        }
         if icons_toggled {
             self.desktop_icons_setting_changed();
         }
@@ -1981,6 +1985,8 @@ impl App {
         for window in self.fences.values() {
             window.redraw();
         }
+        // The capsule's placeholder is in the new language.
+        self.desktop_search_visuals_changed();
         self.push_settings_state();
         self.smart_editor_language_changed();
         self.retext_welcome_card();

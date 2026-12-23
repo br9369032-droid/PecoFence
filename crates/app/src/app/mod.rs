@@ -2,13 +2,13 @@
 
 use crate::anchor::{self, AnchorCell, DesktopAnchor, ShowDesktopBehavior, ZMode};
 use crate::commands::{
-    Command, CommandQueue, TransferMode, WM_APP_AFTER_SAVE, WM_APP_COMMAND, WM_APP_DEVICE_AHEAD,
-    WM_APP_DIALOG_OFFER, WM_APP_EVERYTHING_SETUP, WM_APP_FRAME, WM_APP_FS_CHANGED,
-    WM_APP_ICONS_SELECTED, WM_APP_LIVE_WALLPAPER, WM_APP_NAME_BOX_SHOWN, WM_APP_NAMES_LISTED,
-    WM_APP_PEEK_FOCUSED, WM_APP_PREWARM_DONE, WM_APP_SAVE_FAILED, WM_APP_SAVE_WRITTEN,
-    WM_APP_SCRIPT_DONE, WM_APP_SHELL_CHANGED, WM_APP_SHELL_HOST, WM_APP_SMART_FS,
-    WM_APP_SMART_READ, WM_APP_STARTUP_BACKDROPS, WM_APP_STARTUP_TASK, WM_APP_THEMES_CHANGED,
-    WM_APP_TRAY, WM_APP_WALLPAPER, WM_APP_WALLPAPER_READ,
+    Command, CommandQueue, TransferMode, WM_APP_AFTER_SAVE, WM_APP_COMMAND, WM_APP_DESKTOP_SEARCH,
+    WM_APP_DEVICE_AHEAD, WM_APP_DIALOG_OFFER, WM_APP_EVERYTHING_SETUP, WM_APP_FRAME,
+    WM_APP_FS_CHANGED, WM_APP_ICONS_SELECTED, WM_APP_LIVE_WALLPAPER, WM_APP_NAME_BOX_SHOWN,
+    WM_APP_NAMES_LISTED, WM_APP_PEEK_FOCUSED, WM_APP_PREWARM_DONE, WM_APP_SAVE_FAILED,
+    WM_APP_SAVE_WRITTEN, WM_APP_SCRIPT_DONE, WM_APP_SHELL_CHANGED, WM_APP_SHELL_HOST,
+    WM_APP_SMART_FS, WM_APP_SMART_READ, WM_APP_STARTUP_BACKDROPS, WM_APP_STARTUP_TASK,
+    WM_APP_THEMES_CHANGED, WM_APP_TRAY, WM_APP_WALLPAPER, WM_APP_WALLPAPER_READ,
 };
 use crate::fence_window::{
     BackdropMode, BackdropSets, Behavior, FenceContext, FenceWindow, ItemView, SearchMarks, TabView,
@@ -59,6 +59,7 @@ use windows_core::Result;
 mod arrange;
 mod busy;
 mod desktop_import;
+mod desktop_search;
 mod dnd;
 mod everything_setup;
 mod ext_rule;
@@ -847,6 +848,8 @@ pub struct App {
     peek_only: Option<HWND>,
     /// The search list (rows, Everything's answer, a dialog waiting behind the Peek).
     search: search::SearchState,
+    /// The desktop search capsule and its index (see `desktop_search.rs`).
+    desktop_search: desktop_search::DesktopSearchState,
     /// 「安装 Everything」 is running winget.
     everything_installing: bool,
     /// A settings slider's live tick is being applied: `apply_cell_snap` waits for the release.
@@ -1250,6 +1253,14 @@ fn not_recorded(cmd: &Command) -> bool {
             // One for every typed character or move of the caret in a note.
             | Command::PeekSearchType(_)
             | Command::PeekSearchChanged
+            | Command::DesktopSearchChanged(_)
+            | Command::DesktopSearchStep(_)
+            | Command::DesktopSearchOpen
+            | Command::DesktopSearchOpenRow(_)
+            | Command::DesktopSearchOpenFolder
+            | Command::DesktopSearchEscape
+            | Command::DesktopSearchHover(_)
+            | Command::DesktopSearchMoved { .. }
             | Command::FenceFilterText { .. }
             | Command::EditorMessage(_)
             | Command::NoteEditState { .. }
@@ -1682,6 +1693,17 @@ impl App {
                             window::set_timer(hwnd, TIMER_SMART_FS, 1);
                             Some(0)
                         }
+                        WM_APP_DESKTOP_SEARCH => {
+                            // 0: a scan finished (take it up now). 1: the desktop
+                            // changed (taken up after a quiet moment; each new change
+                            // puts the moment off).
+                            window::set_timer(
+                                hwnd,
+                                desktop_search::TIMER_DESKTOP_SEARCH,
+                                if wparam == 1 { 500 } else { 1 },
+                            );
+                            Some(0)
+                        }
                         lnk_targets::WM_APP_LNK_TARGETS => {
                             window::set_timer(hwnd, lnk_targets::TIMER_LNK_TARGETS, 1);
                             Some(0)
@@ -2042,6 +2064,7 @@ impl App {
                                 | TIMER_PORTAL_BACK
                                 | TIMER_CONFIG_LOCKED
                                 | desktop_import::TIMER_WINDOWS_PLACES
+                                | desktop_search::TIMER_DESKTOP_SEARCH
                                 | TIMER_STARTUP_BACKDROPS => {
                                     if let Ok(mut guard) = cell.try_borrow_mut()
                                         && let Some(app) = guard.as_mut()
@@ -2081,6 +2104,9 @@ impl App {
                                             TIMER_SMART_SOON => app.run_soon_smart(),
                                             TIMER_SMART_READ => app.drain_smart_reads(),
                                             TIMER_SMART_FS => app.smart_watchers_fired(),
+                                            desktop_search::TIMER_DESKTOP_SEARCH => {
+                                                app.desktop_search_timer()
+                                            }
                                             TIMER_SMART_WAIT => app.look_for_everything(),
                                             lnk_targets::TIMER_LNK_TARGETS
                                             | lnk_targets::TIMER_LNK_HELD => app.lnk_targets_read(),
@@ -2965,6 +2991,7 @@ impl App {
             peek_passed_over: None,
             peek_only: None,
             search: Default::default(),
+            desktop_search: Default::default(),
             everything_installing: false,
             snap_held: false,
             dying: Vec::new(),
@@ -3612,6 +3639,8 @@ impl App {
         // 像桌面一样排列 was arranged while the other windows were still hidden: now they show,
         // the loose icons flow around them.
         app.arrange_desktop_fence();
+        // The desktop search capsule, with the fences shown and the wallpaper read.
+        app.sync_desktop_search();
         if let Some(a) = app.anchor.borrow_mut().as_mut() {
             a.reanchor("after show");
             tracing::debug!(
@@ -5027,6 +5056,14 @@ impl App {
             Command::PeekSearchActions => self.show_search_actions(None),
             Command::PeekSearchRowMenu { row, x, y } => self.search_row_menu(row, x, y),
             Command::EverythingResults { kind, bytes } => self.on_everything_results(kind, &bytes),
+            Command::DesktopSearchChanged(text) => self.desktop_search_changed(text),
+            Command::DesktopSearchStep(step) => self.desktop_search_step(step),
+            Command::DesktopSearchOpen => self.desktop_search_open(),
+            Command::DesktopSearchOpenRow(row) => self.desktop_search_open_row(row),
+            Command::DesktopSearchOpenFolder => self.desktop_search_open_folder(),
+            Command::DesktopSearchEscape => self.desktop_search_escape(),
+            Command::DesktopSearchHover(row) => self.desktop_search_hover(row),
+            Command::DesktopSearchMoved { rect } => self.desktop_search_moved(rect),
             Command::ApplyRulesNow => {
                 let (moved, step) = self.apply_rules_now();
                 let shown = step.is_some_and(|id| self.offer_undo_refiled(id, moved));

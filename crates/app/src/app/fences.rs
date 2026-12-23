@@ -924,6 +924,8 @@ impl App {
         // they glide; each one takes its new part of it as it moves.
         tracing::debug!(same_monitors, "display change: backdrops");
         self.refresh_visuals(!same_monitors);
+        // The capsule goes back to its remembered place on the monitors as they are now.
+        self.desktop_search_display_changed();
         // 像桌面一样排列: the new work area (and the fences placed again on it).
         self.arrange_desktop_fence();
         // Everything above has read the new places: now the windows travel there.

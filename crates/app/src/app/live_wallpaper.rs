@@ -927,6 +927,7 @@ impl App {
         for window in self.fences.values() {
             window.set_backdrops(backdrops.clone());
         }
+        self.desktop_search_visuals_changed();
         self.tell_live_wallpaper();
     }
 

@@ -219,7 +219,8 @@ mod tests {
         for query in ["wx", "weixin", "weix", "wexin", "微信", "WX"] {
             let hits = search(&entries, query, &no_history, 10);
             assert_eq!(names(&entries, &hits), ["微信"], "{query}");
-            assert_eq!(hits[0].ranges, [0..2], "{query}");
+            assert_eq!(hits[0].ranges.len(), 1, "{query}");
+            assert_eq!(hits[0].ranges[0], 0..2, "{query}");
         }
         let hits = search(&entries, "ysb", &no_history, 10);
         assert_eq!(names(&entries, &hits), ["预算表.xlsx"]);
