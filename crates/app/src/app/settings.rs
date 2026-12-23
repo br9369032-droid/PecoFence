@@ -1681,6 +1681,11 @@ impl App {
     /// `by`: where the change came from (`settings`, `cli`, `import`), for the log.
     pub(super) fn apply_settings(&mut self, mut new: pecofence_core::Settings, by: &'static str) {
         let old = self.state.config.settings.clone();
+        // The usage-statistics migration marker moves only at load
+        // (`Settings::migrate_usage_stats_default_off`): a page, an import or
+        // the CLI that does not carry it must not make the migration run
+        // again and force a switch the user turned back on off.
+        new.usage_stats_default_off_migrated = old.usage_stats_default_off_migrated;
         if new == old {
             return;
         }

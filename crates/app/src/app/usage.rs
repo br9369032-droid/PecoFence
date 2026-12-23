@@ -58,6 +58,21 @@ fn local_now() -> (String, u32) {
     (day.to_string(), second)
 }
 
+/// Deletes `usage.json` with its install number, as switching the statistics
+/// off does. True when a file was there and is gone; a missing file is no
+/// error. Held under `FILE_LOCK`, so a write under way cannot put it back.
+fn delete_usage_file(file: &Path) -> bool {
+    let _held = FILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    match std::fs::remove_file(file) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(%error, "usage statistics: usage.json not deleted");
+            false
+        }
+    }
+}
+
 /// Writes `usage.json` when something changed since it was last written.
 fn write(file: &Path) {
     let _held = FILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -124,7 +139,7 @@ impl App {
             if !self.state.config.settings.usage_stats
                 && self.state.locked_config.is_none()
                 && let Some(run) = &self.usage
-                && std::fs::remove_file(&run.file).is_ok()
+                && delete_usage_file(&run.file)
             {
                 tracing::info!("usage statistics: off at this start, usage.json deleted");
             }
@@ -167,12 +182,7 @@ impl App {
             return Some(last_app);
         }
         recorder::stop();
-        let _held = FILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(error) = std::fs::remove_file(&run.file)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%error, "usage statistics: usage.json not deleted");
-        }
+        delete_usage_file(&run.file);
         None
     }
 
@@ -330,6 +340,23 @@ fn health(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn switching_off_deletes_usage_json_with_its_install_number() {
+        // The cleanup the one-time default-off migration relies on (and a
+        // switch off by hand): the file goes, a missing one is no error.
+        let dir = std::env::temp_dir().join(format!(
+            "pecofence-usage-delete-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE_NAME);
+        std::fs::write(&file, "{\"id\":\"install-number\"}").unwrap();
+        assert!(delete_usage_file(&file));
+        assert!(!file.exists());
+        assert!(!delete_usage_file(&file));
+        let _ = std::fs::remove_dir(&dir);
+    }
 
     #[test]
     fn health_says_how_a_start_went_only_on_the_day_of_that_start() {

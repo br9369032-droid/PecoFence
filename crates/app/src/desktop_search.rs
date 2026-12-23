@@ -49,6 +49,9 @@ const TIMER_BLINK: usize = 1;
 /// The EDIT lost the keyboard: taken up a moment later, once a click on the capsule
 /// itself (which takes the foreground from the EDIT first) has had its say.
 const TIMER_BLUR: usize = 2;
+/// Ending the hover-front place was asked while the anchor was busy (see
+/// `try_with_cell`): asked again a moment later, once it is free.
+const TIMER_HOVER_END: usize = 3;
 const VK_UP: u32 = 0x26;
 const VK_DOWN: u32 = 0x28;
 const VK_N: u32 = 0x4E;
@@ -517,11 +520,9 @@ impl DesktopSearch {
         apply_geometry(&shared);
         shared.borrow_mut().redraw();
         window.show_no_activate();
-        {
-            let v = shared.borrow();
-            desktop::show_no_activate(v.shadow.hwnd());
-            let _ = desktop::insert_after(v.shadow.hwnd(), hwnd);
-        }
+        let shadow = shared.borrow().shadow.hwnd();
+        desktop::show_no_activate(shadow);
+        let _ = desktop::insert_after(shadow, hwnd);
         tracing::info!(at = ?(rect.left, rect.top), dpi, "desktop search capsule made");
         Ok(Self {
             window,
@@ -662,14 +663,18 @@ impl Drop for DesktopSearch {
                 *a = None;
             }
         });
-        let mut v = self.view.borrow_mut();
-        v.bitmaps.borrow_mut().remove(&v.backdrop_key);
-        if let Some(input) = v.input.take() {
+        // Nothing of the view stays borrowed across the window calls below:
+        // destroying the EDIT can send its kill-focus notification back here.
+        let (input, shadow) = {
+            let mut v = self.view.borrow_mut();
+            v.bitmaps.borrow_mut().remove(&v.backdrop_key);
+            (v.input.take(), v.shadow.hwnd())
+        };
+        if let Some(input) = input {
             drop(input.edit);
             drop(input.window);
         }
-        v.shadow.hide();
-        drop(v);
+        desktop::hide_window(shadow);
         self.window.hide();
         tracing::info!("desktop search capsule taken away");
     }
@@ -740,7 +745,9 @@ fn on_key(vk: u32) -> bool {
         return false;
     };
     let (edit_hwnd, queue) = {
-        let v = view.borrow();
+        let Ok(v) = view.try_borrow() else {
+            return false;
+        };
         (v.edit_hwnd(), v.queue.clone())
     };
     if matches!(vk, msg::VK_RETURN | msg::VK_ESCAPE | VK_UP | VK_DOWN)
@@ -884,9 +891,10 @@ fn handle(
                 queue.push(Command::DesktopSearchMoved { rect });
                 if press.was_focused {
                     focus_view(view);
-                } else if let Some(a) = view.borrow().anchor.borrow_mut().as_mut() {
+                } else {
                     // The press raised it; back into the desktop layer it goes.
-                    a.end_hover_front(hwnd);
+                    let anchor = view.borrow().anchor.clone();
+                    end_hover_front(&anchor, hwnd);
                 }
                 return Some(0);
             }
@@ -926,13 +934,10 @@ fn handle(
             None
         }
         msg::WM_SETCURSOR => {
-            let v = view.borrow();
-            let cursor = if v.hover.is_some() || v.hover_clear {
-                StandardCursor::Hand
-            } else {
-                StandardCursor::IBeam
+            let cursor = match view.try_borrow() {
+                Ok(v) if v.hover.is_some() || v.hover_clear => StandardCursor::Hand,
+                _ => StandardCursor::IBeam,
             };
-            drop(v);
             window::set_standard_cursor(cursor);
             Some(1)
         }
@@ -954,7 +959,10 @@ fn handle(
         msg::WM_TIMER if wparam == TIMER_BLUR => {
             window::kill_timer(hwnd, TIMER_BLUR);
             let ours = {
-                let v = view.borrow();
+                let Ok(v) = view.try_borrow() else {
+                    window::set_timer(hwnd, TIMER_BLUR, 60);
+                    return Some(0);
+                };
                 let front = desktop::foreground_window();
                 front == hwnd
                     || v.input.as_ref().is_some_and(|i| front == i.window.hwnd())
@@ -966,8 +974,21 @@ fn handle(
             }
             Some(0)
         }
+        msg::WM_TIMER if wparam == TIMER_HOVER_END => {
+            window::kill_timer(hwnd, TIMER_HOVER_END);
+            match view.try_borrow() {
+                Ok(v) => {
+                    let anchor = v.anchor.clone();
+                    drop(v);
+                    end_hover_front(&anchor, hwnd);
+                }
+                // The view is mid-change; ask again once it is free.
+                Err(_) => window::set_timer(hwnd, TIMER_HOVER_END, 60),
+            }
+            Some(0)
+        }
         msg::WM_KILLFOCUS => {
-            if view.borrow().focused {
+            if view.try_borrow().is_ok_and(|v| v.focused) {
                 window::set_timer(hwnd, TIMER_BLUR, 60);
             }
             None
@@ -1018,8 +1039,12 @@ fn handle_input(
             Some(0)
         }
         msg::WM_COMMAND if msg::hi_u16(wparam) == edit::EN_KILLFOCUS => {
-            let capsule = view.borrow().capsule;
-            window::set_timer(capsule, TIMER_BLUR, 60);
+            // Sent while the EDIT is destroyed too; the view may be borrowed
+            // by whoever is taking the capsule away, and then there is
+            // nothing left to blur.
+            if let Ok(v) = view.try_borrow() {
+                window::set_timer(v.capsule, TIMER_BLUR, 60);
+            }
             Some(0)
         }
         edit::WM_CTLCOLOREDIT_MSG => view
@@ -1033,7 +1058,9 @@ fn handle_input(
 
 /// The pointer's place in the capsule, DIPs from its top-left.
 fn dip_point(view: &Rc<RefCell<View>>, lparam: isize) -> (f32, f32) {
-    let scale = view.borrow().scale();
+    // A message re-entered while the view is borrowed: the handler's own
+    // `try_borrow_mut` turns it away; the scale only has to not panic here.
+    let scale = view.try_borrow().map_or(1.0, |v| v.scale());
     (
         msg::lo_i16(lparam) as f32 / scale,
         msg::hi_i16(lparam) as f32 / scale,
@@ -1089,14 +1116,54 @@ fn apply_geometry(view: &Rc<RefCell<View>>) {
     }
 }
 
+/// What `try_with_cell` found.
+#[derive(Debug, PartialEq, Eq)]
+enum CellAccess<R> {
+    Done(R),
+    Empty,
+    /// The cell is borrowed already: the caller is running inside a call its
+    /// holder made (the anchor hiding the fences sends `WM_APP_SET_VISIBLE`
+    /// synchronously, and the capsule's handler runs before that borrow ends).
+    Busy,
+}
+
+/// Runs `f` on the cell's value if it is free, never panicking on a borrow
+/// already held. The anchor's own callbacks take the same care
+/// (`try_borrow_mut` in `anchor.rs`): a plain `borrow_mut` here panicked on
+/// every double-click hide, when `set_fences_hidden` held the anchor and the
+/// capsule's hide handler asked it to end the hover-front place.
+fn try_with_cell<T, R>(cell: &RefCell<Option<T>>, f: impl FnOnce(&mut T) -> R) -> CellAccess<R> {
+    match cell.try_borrow_mut() {
+        Err(_) => CellAccess::Busy,
+        Ok(mut guard) => match guard.as_mut() {
+            Some(value) => CellAccess::Done(f(value)),
+            None => CellAccess::Empty,
+        },
+    }
+}
+
+/// Ends the capsule's hover-front place, or asks again shortly when the
+/// anchor is busy: the hide that made it busy ends the place itself after
+/// its loop, and the retry then finds nothing to do.
+fn end_hover_front(anchor: &AnchorCell, capsule: HWND) {
+    if matches!(try_with_cell(anchor, |a| a.end_hover_front(capsule)), CellAccess::Busy) {
+        tracing::debug!(
+            "desktop search capsule: the anchor is busy; ending the hover-front place shortly"
+        );
+        window::set_timer(capsule, TIMER_HOVER_END, 60);
+    }
+}
+
 /// The capsule is the anchor's hover-front window while it has the keyboard.
+/// While the anchor is busy the raise is skipped; the caret blink asks again
+/// while the capsule keeps the keyboard.
 fn raise_front(view: &Rc<RefCell<View>>) {
     let (anchor, capsule) = {
         let v = view.borrow();
         (v.anchor.clone(), v.capsule)
     };
-    if let Some(a) = anchor.borrow_mut().as_mut() {
-        a.raise_hover_front(capsule);
+    if matches!(try_with_cell(&anchor, |a| a.raise_hover_front(capsule)), CellAccess::Busy) {
+        tracing::debug!("desktop search capsule: the anchor is busy; not raised for now");
     }
 }
 
@@ -1169,9 +1236,7 @@ fn blur_view(view: &Rc<RefCell<View>>, restore_front: bool) {
     }
     window::kill_timer(capsule, TIMER_BLINK);
     window::kill_timer(capsule, TIMER_BLUR);
-    if let Some(a) = anchor.borrow_mut().as_mut() {
-        a.end_hover_front(capsule);
-    }
+    end_hover_front(&anchor, capsule);
     apply_geometry(view);
     view.borrow_mut().redraw();
     if let Some(input) = input_hwnd {
@@ -1206,8 +1271,12 @@ fn set_visible(view: &Rc<RefCell<View>>, shown: bool) {
         let (capsule, shadow) = {
             let mut v = view.borrow_mut();
             v.visible = false;
+            // A press still down (or a drag) ends with the hide: its release
+            // must not focus, drag or open a row on the hidden capsule.
+            v.press = None;
             (v.capsule, v.shadow.hwnd())
         };
+        window::release_capture();
         desktop::hide_window(shadow);
         desktop::hide_window(capsule);
         tracing::debug!("desktop search capsule hidden with the fences");
@@ -1671,9 +1740,27 @@ fn name_runs(name: &str, ranges: &[Range<usize>], fitted_chars: usize) -> Vec<(S
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_path, name_runs, utf16_prefix, utf16_suffix};
+    use super::{CellAccess, fit_path, name_runs, try_with_cell, utf16_prefix, utf16_suffix};
     use pecofence_render::theme::font_text;
     use pecofence_render::{FontWeight, TextFormat};
+    use std::cell::RefCell;
+
+    #[test]
+    fn anchor_access_while_borrowed_is_busy_not_a_panic() {
+        // The double-click hide: the anchor is borrowed while it sends the
+        // capsule its hide message, and the capsule's handler asks the
+        // anchor to end its hover-front place from inside that call. A plain
+        // `borrow_mut` panicked there ("RefCell already borrowed").
+        let cell: RefCell<Option<i32>> = RefCell::new(Some(1));
+        let held = cell.borrow_mut();
+        assert_eq!(try_with_cell(&cell, |value| *value += 1), CellAccess::Busy);
+        drop(held);
+        // Once free, the deferred ask runs; an empty cell is its own answer.
+        assert_eq!(try_with_cell(&cell, |value| *value += 1), CellAccess::Done(()));
+        assert_eq!(*cell.borrow(), Some(2));
+        let empty: RefCell<Option<i32>> = RefCell::new(None);
+        assert_eq!(try_with_cell(&empty, |_| ()), CellAccess::Empty);
+    }
 
     #[test]
     fn utf16_offsets_cut_on_characters() {

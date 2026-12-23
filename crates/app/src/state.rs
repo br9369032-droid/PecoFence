@@ -518,6 +518,19 @@ impl AppState {
             let removed = state.locked_config.is_none() && std::fs::remove_file(&marker).is_ok();
             tracing::info!(removed, "usage statistics switched off: unticked in setup");
         }
+        // jk-custom: usage statistics are off by default, and a configuration
+        // from before that default is switched off once, here at load, so the
+        // recorder never starts this run; `begin_usage` then deletes
+        // `usage.json` with its install number, as switching off by hand
+        // does. The marker in the file keeps later starts from forcing it
+        // off again. While another program holds the configuration open the
+        // defaults standing in say nothing, so the migration waits.
+        if state.locked_config.is_none()
+            && state.config.settings.migrate_usage_stats_default_off()
+        {
+            state.dirty = true;
+            tracing::info!("usage statistics switched off: jk-custom default, one-time migration");
+        }
         // A newer version saved this file: what it keeps that this one does not know (the text
         // of a newer kind of fence, say) goes at this version's first save. A copy stays in the
         // backups for when the newer version comes back (docs/UPGRADING.md).

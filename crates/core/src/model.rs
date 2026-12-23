@@ -298,8 +298,19 @@ pub struct Settings {
     pub show_tray_icon: bool,
     /// 发送使用统计: which features are used and in which order, with the version, the Windows
     /// version and a random install number (`usage.rs`). No names, paths or typed text.
-    #[serde(default = "default_true")]
+    /// Off by default in this (jk-custom) build; the settings switch still turns it on.
+    #[serde(default)]
     pub usage_stats: bool,
+    /// The one-time jk-custom migration that switched `usage_stats` off in a
+    /// configuration written before the default changed has run
+    /// (`Settings::migrate_usage_stats_default_off`). A configuration made by
+    /// this build carries it from the start; only a file from before lacks
+    /// it. Nothing but that migration moves it: the settings page, an import
+    /// and the CLI leave it as it stands, so a switch the user turns back on
+    /// stays on.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub usage_stats_default_off_migrated: bool,
     /// Unused (see [`UNUSED_SETTINGS`]).
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -578,6 +589,21 @@ impl PeekSettings {
 }
 
 impl Settings {
+    /// The jk-custom one-time migration: a configuration from before usage
+    /// statistics defaulted off (no `usageStatsDefaultOffMigrated` in the
+    /// file) has them switched off once, however the file stood, and the
+    /// marker set so later starts leave the switch to the user. Returns
+    /// whether it ran. The caller deletes `usage.json` with its install
+    /// number, as switching off by hand does (`app::usage`).
+    pub fn migrate_usage_stats_default_off(&mut self) -> bool {
+        if self.usage_stats_default_off_migrated {
+            return false;
+        }
+        self.usage_stats_default_off_migrated = true;
+        self.usage_stats = false;
+        true
+    }
+
     /// The 「临时显示 Windows 桌面」 shortcut, when `windowsDesktopHotkey` holds a usable one.
     pub fn windows_desktop_hotkey(&self) -> Option<crate::hotkey::Hotkey> {
         self.windows_desktop_hotkey
@@ -650,7 +676,8 @@ impl Default for Settings {
             undo_notices: true,
             auto_check_updates: true,
             show_tray_icon: true,
-            usage_stats: true,
+            usage_stats: false,
+            usage_stats_default_off_migrated: true,
             show_real_icons_when_fences_hidden: false,
             snapping: SnappingSettings::default(),
             zorder: ZOrderSetting::InsertAboveHost,
@@ -3620,6 +3647,40 @@ mod tests {
         assert!(legacy.undo_notices);
         assert!(!legacy.hide_inbox_when_icons_shown);
         assert!(!legacy.keep_icons_hidden);
+    }
+
+    #[test]
+    fn usage_stats_default_off_and_migrate_once() {
+        // A new configuration: off, and already migrated, so nothing forces
+        // anything at its first start.
+        let fresh = Settings::default();
+        assert!(!fresh.usage_stats);
+        assert!(fresh.usage_stats_default_off_migrated);
+
+        // A file from before the default changed: statistics on, no marker.
+        // The migration switches them off once and leaves the marker.
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.insert("usageStats".into(), serde_json::json!(true));
+        assert!(obj.remove("usageStatsDefaultOffMigrated").is_some());
+        let mut legacy: Settings = serde_json::from_value(json).unwrap();
+        assert!(legacy.usage_stats);
+        assert!(!legacy.usage_stats_default_off_migrated);
+        assert!(legacy.migrate_usage_stats_default_off());
+        assert!(!legacy.usage_stats);
+        assert!(legacy.usage_stats_default_off_migrated);
+
+        // Turned back on by hand after the migration, it stays on: later
+        // starts do not run the migration again.
+        legacy.usage_stats = true;
+        assert!(!legacy.migrate_usage_stats_default_off());
+        assert!(legacy.usage_stats);
+
+        // A file that never named the switch reads as off now, not on.
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("usageStats").is_some());
+        let unnamed: Settings = serde_json::from_value(json).unwrap();
+        assert!(!unnamed.usage_stats);
     }
 
     #[test]
