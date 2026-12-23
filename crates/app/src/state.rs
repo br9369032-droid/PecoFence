@@ -525,8 +525,7 @@ impl AppState {
         // does. The marker in the file keeps later starts from forcing it
         // off again. While another program holds the configuration open the
         // defaults standing in say nothing, so the migration waits.
-        if state.locked_config.is_none()
-            && state.config.settings.migrate_usage_stats_default_off()
+        if state.locked_config.is_none() && state.config.settings.migrate_usage_stats_default_off()
         {
             state.dirty = true;
             tracing::info!("usage statistics switched off: jk-custom default, one-time migration");

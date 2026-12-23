@@ -12,8 +12,10 @@
 //! desktop layer, hides with the fences on a double-click and rises for a Peek. While it
 //! has the keyboard it is the anchor's hover-front window, so the anchor does not sink it
 //! under the program it was clicked over; losing the keyboard ends that and collapses the
-//! results. Dragging the capsule (past a few DIPs, so a click still places the caret)
-//! moves it; letting go reports the place for the App to remember.
+//! results. The capsule's edge ring is its drag grip (the SizeAll cursor, the rim lit
+//! while the pointer rests there): dragging it moves the capsule and letting go reports
+//! the place for the App to remember. Inside the ring is the typing area (the IBeam
+//! cursor): a press places the caret and a drag selects, never moves the capsule.
 
 use crate::anchor::AnchorCell;
 use crate::commands::{Command, CommandQueue, WM_APP_SET_VISIBLE};
@@ -70,6 +72,9 @@ const TEXT_X: f32 = 42.0;
 const CLEAR_W: f32 = 40.0;
 /// A press that moves further than this (DIPs) drags the capsule instead of clicking it.
 const DRAG_THRESHOLD_DIP: f32 = 4.0;
+/// The capsule's edge ring (DIPs, round ends included): the drag grip. Inside
+/// it is the typing area, where a press places the caret and a drag selects.
+const EDGE_DIP: f32 = 7.0;
 /// The result rows' icon size in DIPs.
 const ICON_DIP: f32 = 20.0;
 
@@ -95,7 +100,10 @@ pub struct Row {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PressKind {
+    /// Inside the edge ring: typing (caret, selection).
     Capsule,
+    /// On the edge ring: dragging the capsule itself.
+    Edge,
     Clear,
     Row(usize),
 }
@@ -109,6 +117,9 @@ struct Press {
     base_top: i32,
     dragging: bool,
     was_focused: bool,
+    /// Where a typing press put the caret (UTF-16 units): a drag from there
+    /// selects up to the pointer.
+    anchor_units: usize,
 }
 
 struct Input {
@@ -140,6 +151,8 @@ struct View {
     selected: usize,
     hover: Option<usize>,
     hover_clear: bool,
+    /// The pointer rests on the edge ring: the rim lights up as the drag grip.
+    hover_edge: bool,
     /// The EDIT's text, selection (UTF-16 units, ordered), the selection's anchored end
     /// and the word being composed, as last read from the control.
     text: String,
@@ -340,6 +353,7 @@ impl View {
             caret_on: self.caret_on,
             hover: self.hover,
             hover_clear: self.hover_clear,
+            hover_edge: self.hover_edge,
             selected: self.selected,
             rows: &self.rows,
             icons: self.icons.clone(),
@@ -451,6 +465,7 @@ impl DesktopSearch {
             selected: 0,
             hover: None,
             hover_clear: false,
+            hover_edge: false,
             text: String::new(),
             sel_first: 0,
             sel_last: 0,
@@ -789,12 +804,17 @@ fn handle(
                 let mut v = view.try_borrow_mut().ok()?;
                 let hover = row_at(&v, x, y);
                 let hover_clear = clear_at(&v, x, y);
-                let hover_changed = hover != v.hover || hover_clear != v.hover_clear;
+                let hover_edge = !hover_clear && edge_at(x, y);
+                let hover_changed =
+                    hover != v.hover || hover_clear != v.hover_clear || hover_edge != v.hover_edge;
                 let hovered = (hover != v.hover).then_some(hover).flatten();
                 v.hover = hover;
                 v.hover_clear = hover_clear;
+                v.hover_edge = hover_edge;
                 (
-                    v.press.as_ref().map(|p| (p.at, p.rect, p.base_top, p.kind)),
+                    v.press
+                        .as_ref()
+                        .map(|p| (p.at, p.rect, p.base_top, p.kind, p.anchor_units)),
                     hovered.map(|row| (row, v.queue.clone())),
                     hover_changed,
                 )
@@ -803,12 +823,17 @@ fn handle(
                 queue.push(Command::DesktopSearchHover(row));
             }
             window::track_mouse_leave(hwnd);
-            if let Some((at, rect, base_top, kind)) = press {
+            if let Some((at, rect, base_top, kind, anchor_units)) = press {
+                if kind == PressKind::Capsule {
+                    // A typing drag selects from where the press put the caret.
+                    select_to_pointer(view, anchor_units, x);
+                    return Some(0);
+                }
                 let pt = window::cursor_pos();
                 let scale = view.borrow().scale();
                 let moved = (pt.x - at.0).abs() as f32 > DRAG_THRESHOLD_DIP * scale
                     || (pt.y - at.1).abs() as f32 > DRAG_THRESHOLD_DIP * scale;
-                if kind == PressKind::Capsule
+                if kind == PressKind::Edge
                     && (moved || view.borrow().press.as_ref().is_some_and(|p| p.dragging))
                 {
                     {
@@ -833,10 +858,11 @@ fn handle(
         }
         msg::WM_MOUSELEAVE => {
             if let Ok(mut v) = view.try_borrow_mut()
-                && (v.hover.is_some() || v.hover_clear)
+                && (v.hover.is_some() || v.hover_clear || v.hover_edge)
             {
                 v.hover = None;
                 v.hover_clear = false;
+                v.hover_edge = false;
                 v.redraw();
             }
             Some(0)
@@ -849,6 +875,8 @@ fn handle(
                 PressKind::Row(row)
             } else if clear_at(&v, x, y) {
                 PressKind::Clear
+            } else if edge_at(x, y) {
+                PressKind::Edge
             } else {
                 PressKind::Capsule
             };
@@ -859,13 +887,29 @@ fn handle(
                 base_top: v.base_top,
                 dragging: false,
                 was_focused: v.focused,
+                anchor_units: 0,
             });
             drop(v);
             window::set_capture(hwnd);
-            if kind == PressKind::Capsule {
-                // Up out of the desktop layer for the press (and the drag it may
-                // become); the release focuses it or lets it sink back.
-                raise_front(view);
+            match kind {
+                PressKind::Edge => {
+                    // Up out of the desktop layer for the press (and the drag
+                    // it may become); the release lets it sink back unless it
+                    // already had the keyboard.
+                    raise_front(view);
+                }
+                PressKind::Capsule => {
+                    // Typing: the keyboard and the caret go where the press
+                    // landed, and a drag from there selects.
+                    focus_view(view);
+                    let anchor_units = caret_to_click(view, x);
+                    if let Ok(mut v) = view.try_borrow_mut()
+                        && let Some(p) = v.press.as_mut()
+                    {
+                        p.anchor_units = anchor_units;
+                    }
+                }
+                _ => {}
             }
             Some(0)
         }
@@ -911,10 +955,17 @@ fn handle(
                     }
                 }
                 PressKind::Capsule => {
-                    focus_view(view);
-                    // The caret goes where the click landed in the text.
-                    if y < HEIGHT_DIP {
-                        caret_to_click(view, x);
+                    // The press already focused and placed the caret, and a
+                    // drag selected; the release leaves both as they stand.
+                }
+                PressKind::Edge => {
+                    // A click on the grip that never became a drag: the
+                    // keyboard stays where it was.
+                    if press.was_focused {
+                        focus_view(view);
+                    } else {
+                        let anchor = view.borrow().anchor.clone();
+                        end_hover_front(&anchor, hwnd);
                     }
                 }
             }
@@ -934,9 +985,24 @@ fn handle(
             None
         }
         msg::WM_SETCURSOR => {
+            // From the pointer itself, not the last hover: the edge ring is
+            // the drag grip (SizeAll), the inside types (IBeam), a row and
+            // the × are clicked (Hand).
             let cursor = match view.try_borrow() {
-                Ok(v) if v.hover.is_some() || v.hover_clear => StandardCursor::Hand,
-                _ => StandardCursor::IBeam,
+                Ok(v) => {
+                    let pt = window::cursor_pos();
+                    let scale = v.scale();
+                    let x = (pt.x - v.rect.left) as f32 / scale;
+                    let y = (pt.y - v.rect.top) as f32 / scale;
+                    if row_at(&v, x, y).is_some() || clear_at(&v, x, y) {
+                        StandardCursor::Hand
+                    } else if edge_at(x, y) {
+                        StandardCursor::SizeAll
+                    } else {
+                        StandardCursor::IBeam
+                    }
+                }
+                Err(_) => StandardCursor::IBeam,
             };
             window::set_standard_cursor(cursor);
             Some(1)
@@ -1075,6 +1141,15 @@ fn row_at(v: &View, x: f32, y: f32) -> Option<usize> {
     (row < v.rows.len()).then_some(row)
 }
 
+/// On the capsule's edge ring (DIPs from its top-left): within `EDGE_DIP` of
+/// any side of the capsule band, round ends included. The results below the
+/// band are not part of the ring.
+fn edge_at(x: f32, y: f32) -> bool {
+    (0.0..WIDTH_DIP).contains(&x)
+        && (0.0..HEIGHT_DIP).contains(&y)
+        && (x < EDGE_DIP || x >= WIDTH_DIP - EDGE_DIP || y < EDGE_DIP || y >= HEIGHT_DIP - EDGE_DIP)
+}
+
 fn clear_at(v: &View, x: f32, y: f32) -> bool {
     (!v.text.is_empty() || !v.composition.is_empty())
         && x >= WIDTH_DIP - CLEAR_W
@@ -1146,7 +1221,10 @@ fn try_with_cell<T, R>(cell: &RefCell<Option<T>>, f: impl FnOnce(&mut T) -> R) -
 /// anchor is busy: the hide that made it busy ends the place itself after
 /// its loop, and the retry then finds nothing to do.
 fn end_hover_front(anchor: &AnchorCell, capsule: HWND) {
-    if matches!(try_with_cell(anchor, |a| a.end_hover_front(capsule)), CellAccess::Busy) {
+    if matches!(
+        try_with_cell(anchor, |a| a.end_hover_front(capsule)),
+        CellAccess::Busy
+    ) {
         tracing::debug!(
             "desktop search capsule: the anchor is busy; ending the hover-front place shortly"
         );
@@ -1162,7 +1240,10 @@ fn raise_front(view: &Rc<RefCell<View>>) {
         let v = view.borrow();
         (v.anchor.clone(), v.capsule)
     };
-    if matches!(try_with_cell(&anchor, |a| a.raise_hover_front(capsule)), CellAccess::Busy) {
+    if matches!(
+        try_with_cell(&anchor, |a| a.raise_hover_front(capsule)),
+        CellAccess::Busy
+    ) {
         tracing::debug!("desktop search capsule: the anchor is busy; not raised for now");
     }
 }
@@ -1223,6 +1304,7 @@ fn blur_view(view: &Rc<RefCell<View>>, restore_front: bool) {
         v.selected = 0;
         v.hover = None;
         v.hover_clear = false;
+        v.hover_edge = false;
         (
             v.capsule,
             v.input.as_ref().map(|i| i.window.hwnd()),
@@ -1373,7 +1455,48 @@ fn place_caret(view: &Rc<RefCell<View>>) {
 }
 
 /// A click in the text: the caret goes to the character nearest the click.
-fn caret_to_click(view: &Rc<RefCell<View>>, x_dip: f32) {
+/// The UTF-16 offset in `text` nearest `at` DIPs from its start.
+fn nearest_units(text: &str, format: &TextFormat, at: f32) -> usize {
+    let mut units = 0usize;
+    let mut best = (0usize, f32::MAX);
+    let mut prefix = String::new();
+    for c in text.chars() {
+        let w = measure(format, &prefix);
+        if (w - at).abs() < best.1 {
+            best = (units, (w - at).abs());
+        }
+        prefix.push(c);
+        units += c.len_utf16();
+    }
+    let w = measure(format, &prefix);
+    if (w - at).abs() < best.1 {
+        best = (units, (w - at).abs());
+    }
+    best.0
+}
+
+/// The caret goes where the click landed in the text; returns that place
+/// (UTF-16 units), the anchor a selection drag extends from.
+fn caret_to_click(view: &Rc<RefCell<View>>, x_dip: f32) -> usize {
+    let (text, format, scroll, edit) = {
+        let v = view.borrow();
+        (
+            v.text.clone(),
+            v.input_format.clone(),
+            v.scroll_dip,
+            v.input.as_ref().map(|i| i.edit.handle()),
+        )
+    };
+    let units = nearest_units(&text, &format, x_dip - TEXT_X + scroll);
+    if let Some(edit) = edit {
+        edit.select(units, units);
+        sync_from_edit(view);
+    }
+    units
+}
+
+/// A typing drag: the selection runs from the press's caret to the pointer.
+fn select_to_pointer(view: &Rc<RefCell<View>>, anchor_units: usize, x_dip: f32) {
     let (text, format, scroll, edit) = {
         let v = view.borrow();
         (
@@ -1386,23 +1509,8 @@ fn caret_to_click(view: &Rc<RefCell<View>>, x_dip: f32) {
     let Some(edit) = edit else {
         return;
     };
-    let at = x_dip - TEXT_X + scroll;
-    let mut units = 0usize;
-    let mut best = (0usize, f32::MAX);
-    let mut prefix = String::new();
-    for c in text.chars() {
-        let w = measure(&format, &prefix);
-        if (w - at).abs() < best.1 {
-            best = (units, (w - at).abs());
-        }
-        prefix.push(c);
-        units += c.len_utf16();
-    }
-    let w = measure(&format, &prefix);
-    if (w - at).abs() < best.1 {
-        best = (units, (w - at).abs());
-    }
-    edit.select(best.0, best.0);
+    let units = nearest_units(&text, &format, x_dip - TEXT_X + scroll);
+    edit.select(anchor_units, units);
     sync_from_edit(view);
 }
 
@@ -1483,6 +1591,7 @@ struct DrawState<'a> {
     caret_on: bool,
     hover: Option<usize>,
     hover_clear: bool,
+    hover_edge: bool,
     selected: usize,
     rows: &'a [Row],
     icons: Rc<RefCell<IconCache>>,
@@ -1544,12 +1653,19 @@ fn draw_capsule(
             );
         }
     }
-    // The rim: one hairline of the theme's stroke inside the edge.
+    // The rim: one hairline of the theme's stroke inside the edge. While the
+    // pointer rests on the edge ring it takes a wash of the accent, the only
+    // sign that the ring is the drag grip (no dots, no button).
     let inset = Rect::new(0.5, 0.5, w - 0.5, h - 0.5);
+    let (rim, rim_width) = if d.hover_edge {
+        (with_alpha(theme.accent, 0.55), 1.5)
+    } else {
+        (theme.stroke, 1.0)
+    };
     s.draw_rounded_rect(
         &RoundedRect::uniform(inset, radius),
-        &s.create_solid_brush(theme.stroke)?,
-        1.0,
+        &s.create_solid_brush(rim)?,
+        rim_width,
     );
     // The magnifier.
     s.draw_text(
@@ -1740,7 +1856,10 @@ fn name_runs(name: &str, ranges: &[Range<usize>], fitted_chars: usize) -> Vec<(S
 
 #[cfg(test)]
 mod tests {
-    use super::{CellAccess, fit_path, name_runs, try_with_cell, utf16_prefix, utf16_suffix};
+    use super::{
+        CellAccess, EDGE_DIP, HEIGHT_DIP, WIDTH_DIP, edge_at, fit_path, name_runs, nearest_units,
+        try_with_cell, utf16_prefix, utf16_suffix,
+    };
     use pecofence_render::theme::font_text;
     use pecofence_render::{FontWeight, TextFormat};
     use std::cell::RefCell;
@@ -1756,10 +1875,43 @@ mod tests {
         assert_eq!(try_with_cell(&cell, |value| *value += 1), CellAccess::Busy);
         drop(held);
         // Once free, the deferred ask runs; an empty cell is its own answer.
-        assert_eq!(try_with_cell(&cell, |value| *value += 1), CellAccess::Done(()));
+        assert_eq!(
+            try_with_cell(&cell, |value| *value += 1),
+            CellAccess::Done(())
+        );
         assert_eq!(*cell.borrow(), Some(2));
         let empty: RefCell<Option<i32>> = RefCell::new(None);
         assert_eq!(try_with_cell(&empty, |_| ()), CellAccess::Empty);
+    }
+
+    #[test]
+    fn the_edge_ring_drags_and_the_inside_types() {
+        let mid_y = HEIGHT_DIP / 2.0;
+        let mid_x = WIDTH_DIP / 2.0;
+        // The ring: both round ends, top and bottom.
+        assert!(edge_at(EDGE_DIP - 1.0, mid_y));
+        assert!(edge_at(WIDTH_DIP - EDGE_DIP + 1.0, mid_y));
+        assert!(edge_at(mid_x, EDGE_DIP - 1.0));
+        assert!(edge_at(mid_x, HEIGHT_DIP - EDGE_DIP + 1.0));
+        // The inside, the ring's inner boundary included.
+        assert!(!edge_at(mid_x, mid_y));
+        assert!(!edge_at(EDGE_DIP, mid_y));
+        assert!(!edge_at(WIDTH_DIP - EDGE_DIP, mid_y));
+        assert!(!edge_at(mid_x, EDGE_DIP));
+        assert!(!edge_at(mid_x, HEIGHT_DIP - EDGE_DIP));
+        // Outside the capsule band (the results below it) is not the ring.
+        assert!(!edge_at(mid_x, HEIGHT_DIP + 10.0));
+        assert!(!edge_at(-1.0, mid_y));
+        assert!(!edge_at(WIDTH_DIP + 1.0, mid_y));
+    }
+
+    #[test]
+    fn nearest_units_follows_the_pointer() {
+        let format = TextFormat::with_locale(font_text(), 14.0, FontWeight::NORMAL, "zh-CN")
+            .expect("a text format");
+        assert_eq!(nearest_units("微信a", &format, -10.0), 0);
+        assert_eq!(nearest_units("微信a", &format, 10_000.0), 3);
+        assert_eq!(nearest_units("", &format, 10.0), 0);
     }
 
     #[test]
