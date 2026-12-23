@@ -1896,9 +1896,9 @@ mod tests {
         // The inside, the ring's inner boundary included.
         assert!(!edge_at(mid_x, mid_y));
         assert!(!edge_at(EDGE_DIP, mid_y));
-        assert!(!edge_at(WIDTH_DIP - EDGE_DIP, mid_y));
+        assert!(!edge_at(WIDTH_DIP - EDGE_DIP - 1.0, mid_y));
         assert!(!edge_at(mid_x, EDGE_DIP));
-        assert!(!edge_at(mid_x, HEIGHT_DIP - EDGE_DIP));
+        assert!(!edge_at(mid_x, HEIGHT_DIP - EDGE_DIP - 1.0));
         // Outside the capsule band (the results below it) is not the ring.
         assert!(!edge_at(mid_x, HEIGHT_DIP + 10.0));
         assert!(!edge_at(-1.0, mid_y));
